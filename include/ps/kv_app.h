@@ -294,7 +294,9 @@ class KVWorker : public SimpleApp {
     callbacks_[timestamp] = cb;
   }
 
-  int AllocTimestamp() { return obj_->NewRequest(kServerGroup); }
+  int AllocTimestamp(int peers = 0) {
+    return obj_->NewRequest(kServerGroup, peers);
+  }
 
   void EraseRecvKvs(int ts) {
     mu_.lock();
@@ -604,6 +606,7 @@ void KVServer<Val>::Response(const KVMeta& req, const KVPairs<Val>& res,
   msg.meta.addr = req.addr;
   msg.meta.val_len = req.val_len;
   msg.meta.option = req.option;
+  msg.meta.is_tensor = req.is_tensor;
 #ifdef DMLC_USE_CUDA
   if (event != nullptr) {
     msg.meta.tensor_ev = event;
@@ -753,6 +756,9 @@ void KVWorker<Val>::Process(const Message& msg) {
     SimpleApp::Process(msg);
     return;
   }
+  // AF uses registered pull destinations. Customer records completion after
+  // this call. There is no generic KV copy or per-server callback to retain.
+  if (msg.meta.is_tensor) return;
   // store the data for pulling
   int ts = msg.meta.timestamp;
   if (!msg.meta.push && msg.data.size()) {

@@ -390,6 +390,13 @@ class RDMATransport : public Transport {
     req->meta_len = msg_buf->inline_len;
     req->origin_addr = reinterpret_cast<uint64_t>(msg_buf);
     req->data_num = msg_buf->data.size();
+#ifdef STEPMESH_USE_GDR
+    // Tensor pull requests send only metadata. Their local SArray describes
+    // the worker's write-back destination, not a server-side receive buffer.
+    if (msg.meta.is_tensor && msg.meta.request && !msg.meta.push) {
+      req->data_num = 0;
+    }
+#endif
     req->key = msg.meta.key;
     for (size_t i = 0; i < req->data_num; ++i) {
       req->data_len[i] = msg.data[i].size();

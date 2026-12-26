@@ -12,6 +12,8 @@
 #include <utility>
 #include <string>
 #include <vector>
+#include <optional>
+#include <limits>
 
 #include <chrono>
 
@@ -93,10 +95,19 @@ void respond(std::vector<torch::Tensor>& tensors,
   AFTensorMeta reqmeta;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    PS_CHECK_NE(meta_map_.find(handler), meta_map_.end());
-    reqmeta = meta_map_[handler];
+    auto it = meta_map_.find(handler);
+    TORCH_CHECK(it != meta_map_.end(), "unknown or completed handler");
+    const auto& pulls = it->second.pull_metas;
+    TORCH_CHECK(tensors.size() == pulls.size(), "wrong response count");
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      const auto& t = tensors[i];
+      TORCH_CHECK(t.is_contiguous() && t.nbytes() == static_cast<size_t>(pulls[i].val_len),
+                  "response must be contiguous and match pull buffer byte count");
+      TORCH_CHECK(!t.is_cuda() || t.get_device() == gpu_, "wrong response GPU");
+    }
+    reqmeta = std::move(it->second);
+    meta_map_.erase(it);
   }
-  PS_CHECK_EQ(tensors.size(), reqmeta.pull_tensors.size());
   std::vector<KeyTensor> result;
   for (size_t i = 0; i < tensors.size(); ++i) {
     result.push_back({reqmeta.pull_tensors[i].key, std::move(tensors[i].detach())});
@@ -121,10 +132,23 @@ int push_pull(std::vector<torch::Tensor>& push_tensors,
               std::vector<uint64_t>& push_keys,
               std::vector<torch::Tensor>& pull_tensors,
               std::vector<uint64_t>& pull_keys,
-              bool need_event = true) {
-
-  PS_CHECK_EQ(push_tensors.size(), push_keys.size());
-  PS_CHECK_EQ(pull_tensors.size(), pull_keys.size());
+              bool need_event = true, bool sharded = false,
+              std::optional<int> server_rank = std::nullopt) {
+  TORCH_CHECK(fworker_, "push_pull requires an initialized worker");
+  TORCH_CHECK(push_tensors.size() == push_keys.size(), "wrong push key count");
+  TORCH_CHECK(pull_tensors.size() == pull_keys.size(), "wrong pull key count");
+  if (server_rank || sharded) {
+    for (const auto* batch : {&push_tensors, &pull_tensors}) {
+      for (const auto& t : *batch) {
+        TORCH_CHECK(t.dim() <= 8, "StepMesh metadata supports up to 8 dimensions");
+        TORCH_CHECK(t.is_cuda() && t.get_device() == gpu_,
+                    "directed transfers require CUDA tensors on STEPMESH_GPU");
+        TORCH_CHECK(t.is_contiguous() && t.numel() > 0 &&
+                        t.nbytes() <= std::numeric_limits<int>::max(),
+                    "expected contiguous nonempty tensors below 2 GiB");
+      }
+    }
+  }
 
   auto push_batch = KeyTensorBatch(push_tensors.size());
   auto pull_batch = KeyTensorBatch(pull_tensors.size());
@@ -138,7 +162,8 @@ int push_pull(std::vector<torch::Tensor>& push_tensors,
         static_cast<uint64_t>(pull_keys[i]), std::move(pull_tensors[i].detach())
     };
   }
-  return fworker_->ZBatchPushPull(push_batch, pull_batch, need_event);
+  return fworker_->ZBatchPushPull(push_batch, pull_batch, need_event, server_rank,
+                                  sharded);
 }
 
 void wait(int handler, uint64_t timeout_ms = 1000) {
@@ -251,6 +276,8 @@ void pybind_public(py::module &m){
     py::arg("pull_tensors"),
     py::arg("pull_keys"),
     py::arg("need_event") = true,
+    py::arg("sharded") = false,
+    py::arg("server_rank") = py::none(),
     py::call_guard<py::none>());
   m.def("wait", &wait, 
     py::arg("handler"),
