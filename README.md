@@ -45,6 +45,9 @@ The following diagram illustrates the architecture of the **StepMesh** communica
 
 ## Getting Started
 
+For one worker routing a CUDA batch to a specific FFN server, see the
+[directed routing API and CUDA/RDMA test](docs/directed_cuda.md).
+
 ### Prerequisites
 
 - Ubuntu OS
