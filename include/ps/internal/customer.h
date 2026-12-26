@@ -78,7 +78,7 @@ class Customer {
    * \param recver the receive node id of this request
    * \return the timestamp of this request
    */
-  int NewRequest(int recver);
+  int NewRequest(int recver, int expected_responses = 0);
 
   /**
    * \brief wait until the request is finished. threadsafe
@@ -123,6 +123,7 @@ class Customer {
   ThreadsafeQueue<Message> recv_queue_;
   std::unique_ptr<std::thread> recv_thread_;
 
+  CustomerTracker* LookupTracker(int timestamp);
   std::mutex tracker_mu_;
   std::condition_variable tracker_cond_;
   std::vector<CustomerTracker*> tracker_;

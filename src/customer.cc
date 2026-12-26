@@ -35,14 +35,16 @@ Customer::Customer(int app_id, int customer_id,
 
 Customer::~Customer() { postoffice_->RemoveCustomer(this); }
 
-int Customer::NewRequest(int recver) {
+int Customer::NewRequest(int recver, int expected_responses) {
   PS_CHECK(recver == kServerGroup) << recver;
   std::lock_guard<std::mutex> lk(tracker_mu_);
-  // for push/pull requests, the worker only communication with one instance
-  // from each server instance group
-  int num = postoffice_->GetNodeIDs(recver).size() / postoffice_->group_size();
+  // Generic KV requests expect one response per server group. AF may
+  // explicitly target a single server for both push and pull.
+  const int groups = postoffice_->num_servers();
+  PS_CHECK_GE(expected_responses, 0);
+  PS_CHECK_LE(expected_responses, groups);
   auto* t = new CustomerTracker();
-  t->count = num;
+  t->count = expected_responses ? expected_responses : groups;
   t->response_count.store(0);
   t->response_count_cache = 0;
   t->start_time = GetNanosecond(false);
@@ -50,9 +52,15 @@ int Customer::NewRequest(int recver) {
   return tracker_.size() - 1;
 }
 
+CustomerTracker* Customer::LookupTracker(int timestamp) {
+  // A new concurrent request can reallocate the pointer vector.
+  std::lock_guard<std::mutex> lk(tracker_mu_);
+  return tracker_.at(timestamp);
+}
+
 void Customer::WaitRequest(int timestamp, uint64_t timeout_ms) {
   uint64_t timeout_ns = timeout_ms * 1000000;
-  auto* req = tracker_[timestamp];
+  auto* req = LookupTracker(timestamp);
   int spin_count = 0;
   while (req->count != req->response_count.load(std::memory_order_acquire)) {
     if (spin_count < kMaxSpinCount) {
@@ -74,13 +82,11 @@ void Customer::WaitRequest(int timestamp, uint64_t timeout_ms) {
 }
 
 int Customer::NumResponse(int timestamp) {
-  // std::unique_lock<std::mutex> lk(tracker_mu_);
-  return tracker_[timestamp]->count;
+  return LookupTracker(timestamp)->count;
 }
 
 void Customer::AddResponse(int timestamp, int num) {
-  // std::unique_lock<std::mutex> lk(tracker_mu_);
-  tracker_[timestamp]->response_count.fetch_add(num, std::memory_order_release);
+  LookupTracker(timestamp)->response_count.fetch_add(num, std::memory_order_release);
 }
 
 void Customer::Receiving() {
@@ -93,7 +99,7 @@ void Customer::Receiving() {
     }
     recv_handle_(recv);
     if (!recv.meta.request) {
-      auto t = tracker_[recv.meta.timestamp];
+      auto t = LookupTracker(recv.meta.timestamp);
       PS_CHECK_NE(t, nullptr) << "could not find tracker";
 #ifdef STEPMESH_ENABLE_TRACE
       t->request = recv.meta.request_trace;
@@ -112,7 +118,7 @@ void Customer::DirectProcess(Message& recv) {
   recv_handle_(recv);
 
   if (!recv.meta.request) {
-    auto t = tracker_[recv.meta.timestamp];
+    auto t = LookupTracker(recv.meta.timestamp);
     PS_CHECK_NE(t, nullptr) << "could not find tracker";
 #ifdef STEPMESH_ENABLE_TRACE
     t->request = recv.meta.request_trace;
@@ -128,7 +134,7 @@ void Customer::DirectProcess(Message& recv) {
 std::pair<struct Trace, struct Trace> Customer::FetchTrace(int timestamp) {
 #ifdef STEPMESH_ENABLE_TRACE
   std::unique_lock<std::mutex> lk(tracker_mu_);
-  auto p = tracker_[timestamp];
+  auto p = tracker_.at(timestamp);
   return std::make_pair(p->request, p->response);
 #endif  // STEPMESH_ENABLE_TRACE
   return std::make_pair(Trace(), Trace());

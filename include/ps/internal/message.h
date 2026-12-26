@@ -5,6 +5,7 @@
 #ifndef PS_INTERNAL_MESSAGE_H_
 #define PS_INTERNAL_MESSAGE_H_
 #include <array>
+#include <atomic>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -230,19 +231,17 @@ class TensorEvent {
     is_recorded_ = false;
   }
 
-  void Release() { is_released_ = true; }
+  void Release() { is_released_.store(true, std::memory_order_release); }
 
   bool Occupy() {
-    if (is_released_) {
-      is_released_ = false;
-      return true;
-    }
-    return false;
+    bool available = true;
+    return is_released_.compare_exchange_strong(available, false,
+                                                std::memory_order_acquire);
   }
 
  private:
   bool is_recorded_;
-  bool is_released_;
+  std::atomic<bool> is_released_;
   void* ev_ = nullptr;
 };
 
